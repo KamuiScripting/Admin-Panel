@@ -1,0 +1,1803 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local DataStoreService = game:GetService("DataStoreService")
+local Debris = game:GetService("Debris")
+local RunService = game:GetService("RunService")
+local TextChatService = game:GetService("TextChatService")
+
+local AdminConfig = require(ServerScriptService:WaitForChild("AdminConfig"))
+local ItemRegistry = require(ServerScriptService:WaitForChild("ItemRegistry"))
+
+local BanStore = DataStoreService:GetDataStore("AdminBanList_v1")
+
+-- ============================================================
+-- Remotes
+-- ============================================================
+
+local remotesFolder = Instance.new("Folder")
+remotesFolder.Name = "AdminRemotes"
+remotesFolder.Parent = ReplicatedStorage
+
+local CommandEvent = Instance.new("RemoteEvent")
+CommandEvent.Name = "CommandEvent"
+CommandEvent.Parent = remotesFolder
+
+local FlyToggle = Instance.new("RemoteEvent")
+FlyToggle.Name = "FlyToggle"
+FlyToggle.Parent = remotesFolder
+
+local GlobalMessage = Instance.new("RemoteEvent")
+GlobalMessage.Name = "GlobalMessage"
+GlobalMessage.Parent = remotesFolder
+
+local Notify = Instance.new("RemoteEvent")
+Notify.Name = "Notify"
+Notify.Parent = remotesFolder
+
+local Hint = Instance.new("RemoteEvent")
+Hint.Name = "Hint"
+Hint.Parent = remotesFolder
+
+local CheckAdmin = Instance.new("RemoteFunction")
+CheckAdmin.Name = "CheckAdmin"
+CheckAdmin.Parent = remotesFolder
+
+-- Used by the graphical Admin Panel client to render "Welcome back" / role
+-- badge, stat tiles, and the online-staff list. Read-only, admin-gated.
+local AdminPanelInfo = Instance.new("RemoteFunction")
+AdminPanelInfo.Name = "AdminPanelInfo"
+AdminPanelInfo.Parent = remotesFolder
+
+-- Fired at a specific player when their temp Admin status changes, so their
+-- client can show/hide the Admin Panel toggle button live (no rejoin needed).
+local AdminStatusChanged = Instance.new("RemoteEvent")
+AdminStatusChanged.Name = "AdminStatusChanged"
+AdminStatusChanged.Parent = remotesFolder
+
+local ServerStartTime = os.time()
+
+-- ============================================================
+-- State
+-- ============================================================
+
+local godConnections = {}
+local flyingUsers = {}
+local mutedUsers = {}
+local jailedUsers = {}
+local noclipUsers = {}
+local noclipOriginals = {}
+local invisibleOriginals = {}
+
+-- ============================================================
+-- Permissions
+-- ============================================================
+
+local function isAdmin(player)
+
+	-- Studio testing
+	if RunService:IsStudio() then
+		return true
+	end
+
+	for _, id in ipairs(AdminConfig.Owners) do
+		if player.UserId == id then
+			return true
+		end
+	end
+
+	for _, id in ipairs(AdminConfig.Admins) do
+		if player.UserId == id then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function isOwner(player)
+
+	for _, id in ipairs(AdminConfig.Owners) do
+		if player.UserId == id then
+			return true
+		end
+	end
+
+	return false
+end
+
+CheckAdmin.OnServerInvoke = function(player)
+	return isAdmin(player)
+end
+
+AdminPanelInfo.OnServerInvoke = function(player)
+
+	if not isAdmin(player) then
+		return nil
+	end
+
+	local role = isOwner(player) and "Owner" or "Admin"
+
+	local onlineStaff = {}
+
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+
+		if isOwner(otherPlayer) then
+
+			table.insert(onlineStaff, {
+				Name = otherPlayer.Name,
+				Role = "Owner",
+			})
+
+		elseif isAdmin(otherPlayer) then
+
+			table.insert(onlineStaff, {
+				Name = otherPlayer.Name,
+				Role = "Admin",
+			})
+
+		end
+
+	end
+
+	return {
+		Role = role,
+		ServerStartTime = ServerStartTime,
+		PlayerCount = #Players:GetPlayers(),
+		MaxPlayers = Players.MaxPlayers,
+		OnlineStaff = onlineStaff,
+	}
+
+end
+
+local function notify(player, text)
+	Notify:FireClient(player, text)
+end
+
+-- ============================================================
+-- Ban Storage
+-- ============================================================
+
+local function getBanKey(userId)
+	return "ban_" .. tostring(userId)
+end
+
+local function getBan(userId)
+
+	local success, result = pcall(function()
+		return BanStore:GetAsync(getBanKey(userId))
+	end)
+
+	if success then
+		return result
+	end
+
+	return nil
+end
+
+local function setBan(userId, banData)
+
+	pcall(function()
+		BanStore:SetAsync(getBanKey(userId), banData)
+	end)
+
+end
+
+local function removeBan(userId)
+
+	pcall(function()
+		BanStore:RemoveAsync(getBanKey(userId))
+	end)
+
+end
+
+local function checkBanOnJoin(player)
+
+	if isOwner(player) then
+		return
+	end
+
+	local ban = getBan(player.UserId)
+
+	if ban then
+
+		if ban.permanent then
+
+			player:Kick(
+				"You are permanently banned.\nReason: "
+					.. (ban.reason or "N/A")
+			)
+
+		elseif ban.expires and os.time() < ban.expires then
+
+			local remainingMin =
+				math.ceil((ban.expires - os.time()) / 60)
+
+			player:Kick(
+				"You are temporarily banned ("
+					.. remainingMin
+					.. " min left).\nReason: "
+					.. (ban.reason or "N/A")
+			)
+
+		else
+
+			removeBan(player.UserId)
+
+		end
+	end
+end
+
+Players.PlayerAdded:Connect(checkBanOnJoin)
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	checkBanOnJoin(plr)
+end
+
+-- ============================================================
+-- Mute
+-- ============================================================
+
+task.spawn(function()
+
+	local ok, textChannels = pcall(function()
+		return TextChatService:WaitForChild("TextChannels", 10)
+	end)
+
+	if not ok or not textChannels then
+		return
+	end
+
+	local generalChannel =
+		textChannels:WaitForChild("RBXGeneral", 10)
+
+	if not generalChannel then
+		return
+	end
+
+	generalChannel.ShouldDeliverCallback = function(message)
+
+		local source = message.TextSource
+
+		if source and mutedUsers[source.UserId] then
+			return false
+		end
+
+		return true
+	end
+
+end)
+
+-- ============================================================
+-- Player Lookup
+-- ============================================================
+
+local function findPlayers(searchTerm, requester)
+
+	searchTerm = searchTerm or ""
+
+	local lower = string.lower(searchTerm)
+
+	if lower == "me" then
+
+		return { requester }
+
+	elseif lower == "all" then
+
+		return Players:GetPlayers()
+
+	elseif lower == "others" then
+
+		local list = {}
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+
+			if plr ~= requester then
+				table.insert(list, plr)
+			end
+
+		end
+
+		return list
+	end
+
+	local matches = {}
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+
+		if string.sub(
+			string.lower(plr.Name),
+			1,
+			#lower
+			) == lower then
+
+			table.insert(matches, plr)
+
+		end
+	end
+
+	return matches
+end
+
+local function parseDuration(str)
+
+	if not str then
+		return nil
+	end
+
+	local num, unit =
+		string.match(str, "^(%d+)([smhd])$")
+
+	if not num then
+		return nil
+	end
+
+	local mult = {
+		s = 1,
+		m = 60,
+		h = 3600,
+		d = 86400
+	}
+
+	return tonumber(num) * mult[unit]
+end
+
+-- ============================================================
+-- God Mode
+-- ============================================================
+
+local function enableGod(target)
+
+	local userId = target.UserId
+
+	if godConnections[userId] then
+		return
+	end
+
+	local function hook(character)
+
+		local humanoid =
+			character:WaitForChild("Humanoid", 5)
+
+		if not humanoid then
+			return
+		end
+
+		humanoid.MaxHealth = math.huge
+		humanoid.Health = math.huge
+
+		godConnections[userId] =
+			humanoid.HealthChanged:Connect(function(health)
+
+				if health < humanoid.MaxHealth then
+					humanoid.Health = humanoid.MaxHealth
+				end
+
+			end)
+	end
+
+	if target.Character then
+		hook(target.Character)
+	end
+
+	godConnections[userId .. "_charAdded"] =
+		target.CharacterAdded:Connect(hook)
+
+end
+
+local function disableGod(target)
+
+	local userId = target.UserId
+
+	if godConnections[userId] then
+
+		godConnections[userId]:Disconnect()
+		godConnections[userId] = nil
+
+	end
+
+	if godConnections[userId .. "_charAdded"] then
+
+		godConnections[userId .. "_charAdded"]:Disconnect()
+		godConnections[userId .. "_charAdded"] = nil
+
+	end
+
+	local character = target.Character
+
+	if character then
+
+		local humanoid =
+			character:FindFirstChildOfClass("Humanoid")
+
+		if humanoid then
+
+			humanoid.MaxHealth = 100
+			humanoid.Health = 100
+
+		end
+	end
+end
+
+-- ============================================================
+-- Fling / Kill / Heal / Respawn / Explode
+-- ============================================================
+
+local function flingPlayer(target)
+
+	local character = target.Character
+
+	if not character then
+		return
+	end
+
+	local hrp =
+		character:FindFirstChild("HumanoidRootPart")
+
+	if not hrp then
+		return
+	end
+
+	local bv = Instance.new("BodyVelocity")
+
+	bv.MaxForce =
+		Vector3.new(1, 1, 1) * math.huge
+
+	bv.Velocity = Vector3.new(
+		math.random(-250, 250),
+		math.random(180, 350),
+		math.random(-250, 250)
+	)
+
+	bv.Parent = hrp
+
+	Debris:AddItem(bv, 0.6)
+end
+
+local function killPlayer(target)
+
+	local character = target.Character
+
+	if character then
+
+		local humanoid =
+			character:FindFirstChildOfClass("Humanoid")
+
+		if humanoid then
+			humanoid.Health = 0
+		end
+	end
+end
+
+local function healPlayer(target)
+
+	local character = target.Character
+
+	if character then
+
+		local humanoid =
+			character:FindFirstChildOfClass("Humanoid")
+
+		if humanoid then
+			humanoid.Health = humanoid.MaxHealth
+		end
+	end
+end
+
+local function respawnPlayer(target)
+	target:LoadCharacter()
+end
+
+local function explodePlayer(target)
+
+	local character = target.Character
+
+	local hrp =
+		character and character:FindFirstChild("HumanoidRootPart")
+
+	if not hrp then
+		return
+	end
+
+	local explosion = Instance.new("Explosion")
+
+	explosion.Position = hrp.Position
+	explosion.BlastRadius = 12
+	explosion.BlastPressure = 500000
+	explosion.Parent = workspace
+end
+
+-- ============================================================
+-- Freeze
+-- ============================================================
+
+local function freezePlayer(target)
+
+	local character = target.Character
+
+	local hrp =
+		character and character:FindFirstChild("HumanoidRootPart")
+
+	if hrp then
+		hrp.Anchored = true
+	end
+end
+
+local function unfreezePlayer(target)
+
+	local character = target.Character
+
+	local hrp =
+		character and character:FindFirstChild("HumanoidRootPart")
+
+	if hrp then
+		hrp.Anchored = false
+	end
+end
+
+-- ============================================================
+-- Jail
+-- ============================================================
+
+local JAIL_POSITION = Vector3.new(0, 3000, 0)
+
+local function getOrCreateJailCage()
+
+	local existing =
+		workspace:FindFirstChild("AdminJailCage")
+
+	if existing then
+		return existing
+	end
+
+	local model = Instance.new("Model")
+
+	model.Name = "AdminJailCage"
+
+	local function makeWall(size, position)
+
+		local part = Instance.new("Part")
+
+		part.Size = size
+		part.Position = position
+		part.Anchored = true
+		part.CanCollide = true
+		part.Transparency = 0.6
+		part.Material = Enum.Material.ForceField
+		part.Color = Color3.fromRGB(255, 60, 60)
+		part.Parent = model
+
+		return part
+	end
+
+	makeWall(
+		Vector3.new(14, 1, 14),
+		JAIL_POSITION - Vector3.new(0, 4, 0)
+	)
+
+	makeWall(
+		Vector3.new(14, 10, 1),
+		JAIL_POSITION + Vector3.new(0, 1, 7)
+	)
+
+	makeWall(
+		Vector3.new(14, 10, 1),
+		JAIL_POSITION + Vector3.new(0, 1, -7)
+	)
+
+	makeWall(
+		Vector3.new(1, 10, 14),
+		JAIL_POSITION + Vector3.new(7, 1, 0)
+	)
+
+	makeWall(
+		Vector3.new(1, 10, 14),
+		JAIL_POSITION + Vector3.new(-7, 1, 0)
+	)
+
+	model.Parent = workspace
+
+	return model
+end
+
+local function jailPlayer(target)
+
+	local character = target.Character
+
+	local hrp =
+		character and character:FindFirstChild("HumanoidRootPart")
+
+	if not hrp then
+		return
+	end
+
+	getOrCreateJailCage()
+
+	jailedUsers[target.UserId] = hrp.CFrame
+
+	hrp.CFrame = CFrame.new(JAIL_POSITION)
+end
+
+local function unjailPlayer(target)
+
+	local originalCFrame =
+		jailedUsers[target.UserId]
+
+	jailedUsers[target.UserId] = nil
+
+	local character = target.Character
+
+	local hrp =
+		character and character:FindFirstChild("HumanoidRootPart")
+
+	if hrp and originalCFrame then
+		hrp.CFrame = originalCFrame
+	end
+end
+
+-- ============================================================
+-- Noclip
+-- ============================================================
+
+RunService.Heartbeat:Connect(function()
+
+	for userId in pairs(noclipUsers) do
+
+		local plr =
+			Players:GetPlayerByUserId(userId)
+
+		local character =
+			plr and plr.Character
+
+		if character then
+
+			local originals =
+				noclipOriginals[userId]
+
+			for _, part in ipairs(character:GetDescendants()) do
+
+				if part:IsA("BasePart") then
+
+					if originals[part] == nil then
+						originals[part] = part.CanCollide
+					end
+
+					part.CanCollide = false
+				end
+			end
+		end
+	end
+end)
+
+local function enableNoclip(target)
+
+	noclipUsers[target.UserId] = true
+
+	noclipOriginals[target.UserId] =
+		noclipOriginals[target.UserId] or {}
+
+end
+
+local function disableNoclip(target)
+
+	local userId = target.UserId
+
+	noclipUsers[userId] = nil
+
+	local originals =
+		noclipOriginals[userId]
+
+	if originals then
+
+		for part, wasCollide in pairs(originals) do
+
+			if part and part.Parent then
+				part.CanCollide = wasCollide
+			end
+
+		end
+	end
+
+	noclipOriginals[userId] = nil
+end
+
+-- ============================================================
+-- Invisible / Visible
+-- ============================================================
+
+local function setInvisible(target, invisible)
+
+	local character = target.Character
+
+	if not character then
+		return
+	end
+
+	local userId = target.UserId
+
+	if invisible then
+
+		invisibleOriginals[userId] =
+			invisibleOriginals[userId] or {}
+
+		local originals =
+			invisibleOriginals[userId]
+
+		for _, part in ipairs(character:GetDescendants()) do
+
+			if part:IsA("BasePart")
+				or part:IsA("Decal") then
+
+				if originals[part] == nil then
+					originals[part] = part.Transparency
+				end
+
+				part.Transparency = 1
+			end
+		end
+
+	else
+
+		local originals =
+			invisibleOriginals[userId]
+
+		if originals then
+
+			for part, transparency in pairs(originals) do
+
+				if part and part.Parent then
+					part.Transparency = transparency
+				end
+
+			end
+		end
+
+		invisibleOriginals[userId] = nil
+	end
+end
+
+-- ============================================================
+-- Teleport
+-- ============================================================
+
+local function teleportTo(mover, destinationTarget)
+
+	local moverChar = mover.Character
+	local destChar = destinationTarget.Character
+
+	local moverHrp =
+		moverChar and moverChar:FindFirstChild("HumanoidRootPart")
+
+	local destHrp =
+		destChar and destChar:FindFirstChild("HumanoidRootPart")
+
+	if moverHrp and destHrp then
+
+		moverHrp.CFrame =
+			destHrp.CFrame + Vector3.new(0, 3, 0)
+
+	end
+end
+
+-- ============================================================
+-- Cleanup
+-- ============================================================
+
+Players.PlayerRemoving:Connect(function(player)
+
+	local userId = player.UserId
+
+	flyingUsers[userId] = nil
+	mutedUsers[userId] = nil
+	jailedUsers[userId] = nil
+	noclipUsers[userId] = nil
+	noclipOriginals[userId] = nil
+	invisibleOriginals[userId] = nil
+
+	if godConnections[userId] then
+
+		godConnections[userId]:Disconnect()
+		godConnections[userId] = nil
+
+	end
+
+	if godConnections[userId .. "_charAdded"] then
+
+		godConnections[userId .. "_charAdded"]:Disconnect()
+		godConnections[userId .. "_charAdded"] = nil
+
+	end
+
+end)
+
+-- ============================================================
+-- Help
+-- ============================================================
+
+local HELP_TEXT = table.concat({
+
+	"MOVEMENT: ;fly ;unfly ;speed <player> <num> ;noclip <player> ;unnoclip <player>",
+	"          ;invisible <player> ;visible <player> ;tp <player> ;bring <player>",
+
+	"MODERATION: ;kick <player> [reason] ;ban <player> <10m/2h/1d> [reason] ;pban <player> [reason]",
+	"            ;unban <player/id> ;mute <player> ;unmute <player> ;freeze <player> ;unfreeze <player>",
+	"            ;jail <player> ;unjail <player> ;warn <player> <message>",
+
+	"PLAYER STATE: ;god [player] ;ungod [player] ;kill <player> ;heal <player> ;respawn <player> ;explode <player>",
+
+	"COMM: ;m <message> ;pm <player> <message> ;hint <player/all> <message>",
+
+	"OTHER: ;give <player> <item> ;help",
+
+	"STAFF (Owner only, this server session): ;makeadmin <player> ;removeadmin <player>"
+
+}, "\n")
+
+-- ============================================================
+-- COMMAND DISPATCH
+-- ============================================================
+
+CommandEvent.OnServerEvent:Connect(function(player, rawText)
+
+	-- SECURITY CHECK
+	if not isAdmin(player) then
+		return
+	end
+
+	if type(rawText) ~= "string" then
+		return
+	end
+
+	rawText = string.sub(rawText, 1, 300)
+
+	-- ========================================================
+	-- REQUIRE COMMAND PREFIX
+	-- ========================================================
+
+	local prefix = AdminConfig.CommandPrefix
+
+	if string.sub(rawText, 1, #prefix) ~= prefix then
+
+		notify(
+			player,
+			"Commands must start with " .. prefix
+		)
+
+		return
+	end
+
+	-- Remove the prefix
+	rawText = string.sub(
+		rawText,
+		#prefix + 1
+	)
+
+	-- ========================================================
+	-- PARSE COMMAND
+	-- ========================================================
+
+	local parts = {}
+
+	for word in string.gmatch(rawText, "%S+") do
+		table.insert(parts, word)
+	end
+
+	if #parts == 0 then
+		return
+	end
+
+	local cmd = string.lower(parts[1])
+
+	table.remove(parts, 1)
+
+	local args = parts
+
+	-- ========================================================
+	-- HELP
+	-- ========================================================
+
+	if cmd == "help" or cmd == "cmds" then
+
+		notify(player, HELP_TEXT)
+
+		-- ========================================================
+		-- MOVEMENT
+		-- ========================================================
+
+	elseif cmd == "fly" then
+
+		flyingUsers[player.UserId] = true
+
+		FlyToggle:FireClient(
+			player,
+			true
+		)
+
+		notify(player, "Fly enabled.")
+
+	elseif cmd == "unfly" then
+
+		flyingUsers[player.UserId] = nil
+
+		FlyToggle:FireClient(
+			player,
+			false
+		)
+
+		notify(player, "Fly disabled.")
+
+	elseif cmd == "speed" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		local value =
+			tonumber(args[2]) or 16
+
+		for _, target in ipairs(targets) do
+
+			local humanoid =
+				target.Character
+				and target.Character:FindFirstChildOfClass("Humanoid")
+
+			if humanoid then
+				humanoid.WalkSpeed = value
+			end
+
+		end
+
+		notify(
+			player,
+			"Set speed "
+				.. value
+				.. " for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "noclip" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			enableNoclip(target)
+		end
+
+		notify(
+			player,
+			"Noclip ON for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "unnoclip" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			disableNoclip(target)
+		end
+
+		notify(
+			player,
+			"Noclip OFF for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "invisible" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			setInvisible(target, true)
+		end
+
+		notify(
+			player,
+			"Invisible ON for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "visible" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			setInvisible(target, false)
+		end
+
+		notify(
+			player,
+			"Invisible OFF for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "tp" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		if targets[1] then
+
+			teleportTo(
+				player,
+				targets[1]
+			)
+
+			notify(
+				player,
+				"Teleported to "
+					.. targets[1].Name
+					.. "."
+			)
+
+		end
+
+	elseif cmd == "bring" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			teleportTo(target, player)
+		end
+
+		notify(
+			player,
+			"Brought "
+				.. #targets
+				.. " player(s) to you."
+		)
+
+	elseif cmd == "fling" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			flingPlayer(target)
+		end
+
+		notify(
+			player,
+			"Flung "
+				.. #targets
+				.. " player(s)."
+		)
+
+		-- ========================================================
+		-- MODERATION
+		-- ========================================================
+
+	elseif cmd == "kick" then
+
+		local targetName = args[1]
+
+		local reason =
+			table.concat(args, " ", 2)
+
+		if reason == "" then
+			reason = "Kicked by admin"
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		local count = 0
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+
+				target:Kick(reason)
+
+				count += 1
+
+			end
+		end
+
+		notify(
+			player,
+			"Kicked "
+				.. count
+				.. " player(s)."
+		)
+
+	elseif cmd == "ban" then
+
+		local targetName = args[1]
+		local durationStr = args[2]
+
+		local reason =
+			table.concat(args, " ", 3)
+
+		if reason == "" then
+			reason = "Banned by admin"
+		end
+
+		local seconds =
+			parseDuration(durationStr)
+
+		if not seconds then
+
+			notify(
+				player,
+				"Invalid duration. Use 10m, 2h, 1d, etc."
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		local count = 0
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+
+				setBan(
+					target.UserId,
+					{
+						permanent = false,
+						expires = os.time() + seconds,
+						reason = reason,
+						bannedBy = player.Name,
+					}
+				)
+
+				target:Kick(
+					"Temporarily banned.\nReason: "
+						.. reason
+				)
+
+				count += 1
+
+			end
+		end
+
+		notify(
+			player,
+			"Temp-banned "
+				.. count
+				.. " player(s) for "
+				.. durationStr
+				.. "."
+		)
+
+	elseif cmd == "pban" then
+
+		local targetName = args[1]
+
+		local reason =
+			table.concat(args, " ", 2)
+
+		if reason == "" then
+			reason = "Permanently banned by admin"
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		local count = 0
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+
+				setBan(
+					target.UserId,
+					{
+						permanent = true,
+						reason = reason,
+						bannedBy = player.Name,
+					}
+				)
+
+				target:Kick(
+					"Permanently banned.\nReason: "
+						.. reason
+				)
+
+				count += 1
+
+			end
+		end
+
+		notify(
+			player,
+			"Perma-banned "
+				.. count
+				.. " player(s)."
+		)
+
+	elseif cmd == "unban" then
+
+		local targetIdentifier = args[1]
+
+		local userId =
+			tonumber(targetIdentifier)
+
+		if not userId and targetIdentifier then
+
+			local success, id =
+				pcall(function()
+
+					return Players:GetUserIdFromNameAsync(
+						targetIdentifier
+					)
+
+				end)
+
+			if success then
+				userId = id
+			end
+		end
+
+		if userId then
+
+			removeBan(userId)
+
+			notify(
+				player,
+				"Unbanned UserId "
+					.. userId
+					.. "."
+			)
+
+		else
+
+			notify(
+				player,
+				"Could not find that user."
+			)
+
+		end
+
+	elseif cmd == "mute" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+				mutedUsers[target.UserId] = true
+			end
+
+		end
+
+		notify(
+			player,
+			"Muted "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "unmute" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			mutedUsers[target.UserId] = nil
+		end
+
+		notify(
+			player,
+			"Unmuted "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "freeze" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+				freezePlayer(target)
+			end
+
+		end
+
+		notify(
+			player,
+			"Froze "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "unfreeze" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			unfreezePlayer(target)
+		end
+
+		notify(
+			player,
+			"Unfroze "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "jail" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+				jailPlayer(target)
+			end
+
+		end
+
+		notify(
+			player,
+			"Jailed "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "unjail" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			unjailPlayer(target)
+		end
+
+		notify(
+			player,
+			"Unjailed "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "warn" then
+
+		local targetName = args[1]
+
+		local message =
+			table.concat(args, " ", 2)
+
+		if message == "" then
+
+			notify(
+				player,
+				"Usage: ;warn <player> <message>"
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		for _, target in ipairs(targets) do
+
+			notify(
+				target,
+				"WARNING from an admin: "
+					.. message
+			)
+
+		end
+
+		notify(
+			player,
+			"Warned "
+				.. #targets
+				.. " player(s)."
+		)
+
+		-- ========================================================
+		-- PLAYER STATE
+		-- ========================================================
+
+	elseif cmd == "god" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			enableGod(target)
+		end
+
+		notify(
+			player,
+			"God mode ON for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "ungod" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			disableGod(target)
+		end
+
+		notify(
+			player,
+			"God mode OFF for "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "kill" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			killPlayer(target)
+		end
+
+		notify(
+			player,
+			"Killed "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "heal" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			healPlayer(target)
+		end
+
+		notify(
+			player,
+			"Healed "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "respawn" then
+
+		local targets =
+			findPlayers(args[1] or "me", player)
+
+		for _, target in ipairs(targets) do
+			respawnPlayer(target)
+		end
+
+		notify(
+			player,
+			"Respawned "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "explode" then
+
+		local targets =
+			findPlayers(args[1], player)
+
+		for _, target in ipairs(targets) do
+			explodePlayer(target)
+		end
+
+		notify(
+			player,
+			"Exploded "
+				.. #targets
+				.. " player(s)."
+		)
+
+		-- ========================================================
+		-- COMMUNICATION
+		-- ========================================================
+
+	elseif cmd == "m" or cmd == "announce" then
+
+		local message =
+			table.concat(args, " ")
+
+		if message == "" then
+
+			notify(
+				player,
+				"Usage: ;m <message>"
+			)
+
+			return
+		end
+
+		GlobalMessage:FireAllClients(message)
+
+	elseif cmd == "pm" then
+
+		local targetName = args[1]
+
+		local message =
+			table.concat(args, " ", 2)
+
+		if message == "" then
+
+			notify(
+				player,
+				"Usage: ;pm <player> <message>"
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		for _, target in ipairs(targets) do
+
+			notify(
+				target,
+				"[PM from "
+					.. player.Name
+					.. "]: "
+					.. message
+			)
+
+		end
+
+		notify(
+			player,
+			"Sent PM to "
+				.. #targets
+				.. " player(s)."
+		)
+
+	elseif cmd == "hint" then
+
+		local targetName = args[1]
+
+		local message =
+			table.concat(args, " ", 2)
+
+		if message == "" then
+
+			notify(
+				player,
+				"Usage: ;hint <player/all> <message>"
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		for _, target in ipairs(targets) do
+			Hint:FireClient(target, message)
+		end
+
+		notify(
+			player,
+			"Sent hint to "
+				.. #targets
+				.. " player(s)."
+		)
+
+		-- ========================================================
+		-- ITEMS
+		-- ========================================================
+
+	elseif cmd == "give" then
+
+		local targetName = args[1]
+		local itemName = args[2]
+
+		if not itemName then
+
+			notify(
+				player,
+				"Usage: ;give <player> <item>"
+			)
+
+			return
+		end
+
+		local giveFunc =
+			ItemRegistry.Items[
+		string.lower(itemName)
+		]
+
+		if not giveFunc then
+
+			notify(
+				player,
+				"Unknown item: "
+					.. tostring(itemName)
+					.. " (add it in ItemRegistry.lua)"
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		for _, target in ipairs(targets) do
+			giveFunc(target)
+		end
+
+		notify(
+			player,
+			"Gave '"
+				.. itemName
+				.. "' to "
+				.. #targets
+				.. " player(s)."
+		)
+
+		-- ========================================================
+		-- STAFF MANAGEMENT (OWNER ONLY, THIS SERVER SESSION)
+		-- ========================================================
+		-- NOTE: this mutates the in-memory AdminConfig.Admins table only, so
+		-- it never edits AdminConfig.lua itself. That means promotions last
+		-- for the current server session only -- for a permanent Admin,
+		-- still add their UserId to AdminConfig.Admins directly in Studio.
+
+	elseif cmd == "makeadmin" then
+
+		if not isOwner(player) then
+
+			notify(
+				player,
+				"Only the Owner can promote admins."
+			)
+
+			return
+		end
+
+		local targetName = args[1]
+
+		if not targetName then
+
+			notify(
+				player,
+				"Usage: ;makeadmin <player>"
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		local count = 0
+
+		for _, target in ipairs(targets) do
+
+			if not isOwner(target) then
+
+				local alreadyAdmin = false
+
+				for _, id in ipairs(AdminConfig.Admins) do
+					if target.UserId == id then
+						alreadyAdmin = true
+						break
+					end
+				end
+
+				if not alreadyAdmin then
+
+					table.insert(AdminConfig.Admins, target.UserId)
+
+					AdminStatusChanged:FireClient(target, true)
+
+					notify(
+						target,
+						"You were promoted to Admin (this session) by "
+							.. player.Name
+							.. "."
+					)
+
+					count += 1
+
+				end
+
+			end
+
+		end
+
+		notify(
+			player,
+			"Granted temporary Admin to "
+				.. count
+				.. " player(s) for this server session."
+		)
+
+	elseif cmd == "removeadmin" then
+
+		if not isOwner(player) then
+
+			notify(
+				player,
+				"Only the Owner can remove admins."
+			)
+
+			return
+		end
+
+		local targetName = args[1]
+
+		if not targetName then
+
+			notify(
+				player,
+				"Usage: ;removeadmin <player>"
+			)
+
+			return
+		end
+
+		local targets =
+			findPlayers(targetName, player)
+
+		local count = 0
+
+		for _, target in ipairs(targets) do
+
+			for i, id in ipairs(AdminConfig.Admins) do
+
+				if target.UserId == id then
+
+					table.remove(AdminConfig.Admins, i)
+
+					AdminStatusChanged:FireClient(target, false)
+
+					count += 1
+
+					break
+				end
+
+			end
+
+		end
+
+		notify(
+			player,
+			"Removed temporary Admin from "
+				.. count
+				.. " player(s) for this session."
+		)
+
+		-- ========================================================
+		-- UNKNOWN COMMAND
+		-- ========================================================
+
+	else
+
+		notify(
+			player,
+			"Unknown command: "
+				.. cmd
+				.. " (try ;help)"
+		)
+
+	end
+
+end)
+
+print("[AdminServer] Loaded successfully.")
