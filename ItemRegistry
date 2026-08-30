@@ -1,0 +1,8 @@
+
+local ItemRegistry = {}
+
+ItemRegistry.Items = {
+	-- add stuff here as you build it
+}
+
+return ItemRegistry
