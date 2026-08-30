@@ -1,2 +1,5 @@
-# Admin-Panel
-Fully working admin panel for roblox
+ AdminConfig.lua - ServerScriptService (as a ModuleScript) 
+ ItemRegistry.lua - ServerScriptService (as a ModuleScript) 
+ AdminServer.lua - ServerScriptService (as a Script) 
+ AdminClient.lua - StarterPlayer.StarterPlayerScripts (as a LocalScript) 
+ AdminPanelClient.lua - StarterPlayer.StarterPlayerScripts (as a LocalScript) 
