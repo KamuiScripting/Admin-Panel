@@ -1,0 +1,266 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local remotesFolder = ReplicatedStorage:WaitForChild("AdminRemotes")
+local CommandEvent = remotesFolder:WaitForChild("CommandEvent")
+local FlyToggle = remotesFolder:WaitForChild("FlyToggle")
+local GlobalMessage = remotesFolder:WaitForChild("GlobalMessage")
+local Notify = remotesFolder:WaitForChild("Notify")
+local Hint = remotesFolder:WaitForChild("Hint")
+local CheckAdmin = remotesFolder:WaitForChild("CheckAdmin")
+
+-- NOTE: permission is based on UserId (see AdminConfig.lua), which is the
+-- same regardless of platform -- console/mobile/PC admins all just add
+-- their UserId there. This script only changes how the CONTROLS work.
+-- (No early-exit here: a player granted temp Admin mid-session via
+-- ";makeadmin" still needs these Notify/Hint/Fly listeners connected.)
+local amAdmin = CheckAdmin:InvokeServer()
+
+-- ============================================================
+-- UI (feedback / hint / announcement toasts only -- the command
+-- bar has been replaced by the graphical Admin Panel)
+-- ============================================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "AdminHUD"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+-- feedback toast (for Notify messages from admin actions)
+local feedback = Instance.new("TextLabel")
+feedback.Name = "Feedback"
+feedback.Size = UDim2.new(0, 420, 0, 0)
+feedback.AutomaticSize = Enum.AutomaticSize.Y
+feedback.Position = UDim2.new(0.5, -210, 0, 8)
+feedback.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+feedback.BackgroundTransparency = 0.2
+feedback.BorderSizePixel = 0
+feedback.Visible = false
+feedback.TextColor3 = Color3.fromRGB(230, 230, 230)
+feedback.TextWrapped = true
+feedback.Font = Enum.Font.Gotham
+feedback.TextSize = 14
+feedback.Text = ""
+feedback.Parent = screenGui
+
+local feedbackCorner = Instance.new("UICorner")
+feedbackCorner.CornerRadius = UDim.new(0, 8)
+feedbackCorner.Parent = feedback
+
+local feedbackPadding = Instance.new("UIPadding")
+feedbackPadding.PaddingTop = UDim.new(0, 6)
+feedbackPadding.PaddingBottom = UDim.new(0, 6)
+feedbackPadding.PaddingLeft = UDim.new(0, 8)
+feedbackPadding.PaddingRight = UDim.new(0, 8)
+feedbackPadding.Parent = feedback
+
+local feedbackHideThread = nil
+local function showFeedback(text)
+	feedback.Text = text
+	feedback.Visible = true
+	if feedbackHideThread then task.cancel(feedbackHideThread) end
+	feedbackHideThread = task.delay(5, function()
+		feedback.Visible = false
+	end)
+end
+
+Notify.OnClientEvent:Connect(showFeedback)
+
+-- small hint toast (bottom center, less intrusive than the global banner)
+local hintLabel = Instance.new("TextLabel")
+hintLabel.Name = "HintToast"
+hintLabel.Size = UDim2.new(0, 500, 0, 0)
+hintLabel.AutomaticSize = Enum.AutomaticSize.Y
+hintLabel.Position = UDim2.new(0.5, -250, 1, -80)
+hintLabel.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+hintLabel.BackgroundTransparency = 0.25
+hintLabel.BorderSizePixel = 0
+hintLabel.Visible = false
+hintLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+hintLabel.TextWrapped = true
+hintLabel.Font = Enum.Font.GothamMedium
+hintLabel.TextSize = 16
+hintLabel.Text = ""
+hintLabel.Parent = screenGui
+
+local hintCorner = Instance.new("UICorner")
+hintCorner.CornerRadius = UDim.new(0, 8)
+hintCorner.Parent = hintLabel
+
+local hintPadding = Instance.new("UIPadding")
+hintPadding.PaddingTop = UDim.new(0, 8)
+hintPadding.PaddingBottom = UDim.new(0, 8)
+hintPadding.PaddingLeft = UDim.new(0, 10)
+hintPadding.PaddingRight = UDim.new(0, 10)
+hintPadding.Parent = hintLabel
+
+local hintHideThread = nil
+Hint.OnClientEvent:Connect(function(text)
+	hintLabel.Text = text
+	hintLabel.Visible = true
+	if hintHideThread then task.cancel(hintHideThread) end
+	hintHideThread = task.delay(5, function()
+		hintLabel.Visible = false
+	end)
+end)
+
+-- global announcement banner
+local announceLabel = Instance.new("TextLabel")
+announceLabel.Name = "Announcement"
+announceLabel.Size = UDim2.new(0, 600, 0, 50)
+announceLabel.Position = UDim2.new(0.5, -300, 0, -60)
+announceLabel.BackgroundColor3 = Color3.fromRGB(15, 15, 18)
+announceLabel.BackgroundTransparency = 0.1
+announceLabel.BorderSizePixel = 0
+announceLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+announceLabel.Font = Enum.Font.GothamBold
+announceLabel.TextSize = 22
+announceLabel.TextWrapped = true
+announceLabel.Text = ""
+announceLabel.Parent = screenGui
+
+local announceCorner = Instance.new("UICorner")
+announceCorner.CornerRadius = UDim.new(0, 10)
+announceCorner.Parent = announceLabel
+
+GlobalMessage.OnClientEvent:Connect(function(message)
+	announceLabel.Text = message
+	local tweenIn = TweenService:Create(announceLabel, TweenInfo.new(0.35, Enum.EasingStyle.Quad), {
+		Position = UDim2.new(0.5, -300, 0, 20)
+	})
+	tweenIn:Play()
+	task.delay(4, function()
+		local tweenOut = TweenService:Create(announceLabel, TweenInfo.new(0.35, Enum.EasingStyle.Quad), {
+			Position = UDim2.new(0.5, -300, 0, -60)
+		})
+		tweenOut:Play()
+	end)
+end)
+
+-- ============================================================
+-- Fly (client-side movement of your own character)
+-- Keyboard: WASD + Space/Shift.  Gamepad: left thumbstick + RT/LT.
+-- ============================================================
+local flying = false
+local flySpeed = 100
+local bodyVelocity, bodyGyro
+
+local keysDown = { W = false, A = false, S = false, D = false, Space = false, Shift = false }
+local gamepadMove = Vector3.new(0, 0, 0) -- from left thumbstick
+local gamepadVertical = 0 -- from RT (+1) / LT (-1)
+
+local function startFly()
+	local character = player.Character
+	if not character then return end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid then return end
+
+	flying = true
+	humanoid.PlatformStand = false
+
+	bodyVelocity = Instance.new("BodyVelocity")
+	bodyVelocity.MaxForce = Vector3.new(1, 1, 1) * math.huge
+	bodyVelocity.Velocity = Vector3.new(0, 0, 0)
+	bodyVelocity.Parent = hrp
+
+	bodyGyro = Instance.new("BodyGyro")
+	bodyGyro.MaxTorque = Vector3.new(1, 1, 1) * math.huge
+	bodyGyro.D = 100
+	bodyGyro.P = 3000
+	bodyGyro.Parent = hrp
+end
+
+local function stopFly()
+	flying = false
+	if bodyVelocity then bodyVelocity:Destroy(); bodyVelocity = nil end
+	if bodyGyro then bodyGyro:Destroy(); bodyGyro = nil end
+end
+
+FlyToggle.OnClientEvent:Connect(function(enabled)
+	if enabled then startFly() else stopFly() end
+end)
+
+RunService.RenderStepped:Connect(function()
+	if not flying then return end
+	local character = player.Character
+	if not character then return end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if not hrp or not bodyVelocity or not bodyGyro then return end
+
+	local camCF = camera.CFrame
+	local moveDir = Vector3.new(0, 0, 0)
+
+	-- keyboard
+	if keysDown.W then moveDir += camCF.LookVector end
+	if keysDown.S then moveDir -= camCF.LookVector end
+	if keysDown.A then moveDir -= camCF.RightVector end
+	if keysDown.D then moveDir += camCF.RightVector end
+	if keysDown.Space then moveDir += Vector3.new(0, 1, 0) end
+	if keysDown.Shift then moveDir -= Vector3.new(0, 1, 0) end
+
+	-- gamepad (left stick = forward/strafe relative to camera, triggers = up/down)
+	if gamepadMove.Magnitude > 0.05 then
+		moveDir += (camCF.LookVector * gamepadMove.Z) + (camCF.RightVector * gamepadMove.X)
+	end
+	if math.abs(gamepadVertical) > 0.05 then
+		moveDir += Vector3.new(0, gamepadVertical, 0)
+	end
+
+	if moveDir.Magnitude > 0 then
+		moveDir = moveDir.Unit
+	end
+
+	bodyVelocity.Velocity = moveDir * flySpeed
+	bodyGyro.CFrame = camCF
+end)
+
+-- keyboard bindings
+local keyMap = {
+	[Enum.KeyCode.W] = "W",
+	[Enum.KeyCode.A] = "A",
+	[Enum.KeyCode.S] = "S",
+	[Enum.KeyCode.D] = "D",
+	[Enum.KeyCode.Space] = "Space",
+	[Enum.KeyCode.LeftShift] = "Shift",
+}
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end -- ignore while typing in the command bar
+	local key = keyMap[input.KeyCode]
+	if key then keysDown[key] = true end
+end)
+
+UserInputService.InputEnded:Connect(function(input, _gameProcessed)
+	local key = keyMap[input.KeyCode]
+	if key then keysDown[key] = false end
+end)
+
+-- gamepad bindings (left stick to move/strafe, RT up, LT down)
+UserInputService.InputChanged:Connect(function(input, gameProcessed)
+	if input.KeyCode == Enum.KeyCode.Thumbstick1 then
+		-- Position.X = left/right, Position.Y = forward/back
+		gamepadMove = Vector3.new(input.Position.X, 0, -input.Position.Y)
+	elseif input.KeyCode == Enum.KeyCode.ButtonR2 then
+		gamepadVertical = input.Position.Z -- 0 to 1
+	elseif input.KeyCode == Enum.KeyCode.ButtonL2 then
+		gamepadVertical = -input.Position.Z -- 0 to -1
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input, _gameProcessed)
+	if input.KeyCode == Enum.KeyCode.Thumbstick1 then
+		gamepadMove = Vector3.new(0, 0, 0)
+	elseif input.KeyCode == Enum.KeyCode.ButtonR2 or input.KeyCode == Enum.KeyCode.ButtonL2 then
+		gamepadVertical = 0
+	end
+end)
+
+print("[AdminClient] Loaded.")
