@@ -2,7 +2,7 @@ local AdminConfig = {}
 
 
 AdminConfig.Owners = {
-	1071198237, -- <-- replace with YOUR UserId, then add more if you want
+	0000000000, -- <-- replace with YOUR UserId, then add more if you want
 }
 
 
