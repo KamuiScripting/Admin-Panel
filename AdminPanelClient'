@@ -1,0 +1,812 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+
+-- Shown in the panel header. Edit this per game -- nothing else in this
+-- file needs to change.
+local GAME_TITLE = "ADMIN PANEL"
+
+local remotesFolder = ReplicatedStorage:WaitForChild("AdminRemotes")
+local CommandEvent = remotesFolder:WaitForChild("CommandEvent")
+local CheckAdmin = remotesFolder:WaitForChild("CheckAdmin")
+local AdminPanelInfo = remotesFolder:WaitForChild("AdminPanelInfo")
+local AdminStatusChanged = remotesFolder:WaitForChild("AdminStatusChanged")
+
+-- Build the toggle button/panel for everyone, but only SHOW the toggle to
+-- admins/owners -- and keep listening so a player granted temp Admin mid
+-- session (";makeadmin") gets the button live, with no rejoin needed.
+local amAdmin = CheckAdmin:InvokeServer()
+
+-- ============================================================
+-- Theme
+-- ============================================================
+local Theme = {
+	Background = Color3.fromRGB(16, 13, 22),
+	Panel = Color3.fromRGB(24, 19, 33),
+	PanelLight = Color3.fromRGB(34, 27, 47),
+	Accent = Color3.fromRGB(150, 100, 255),
+	AccentDim = Color3.fromRGB(90, 65, 150),
+	Gold = Color3.fromRGB(255, 200, 80),
+	Blue = Color3.fromRGB(100, 170, 255),
+	Green = Color3.fromRGB(90, 210, 130),
+	Red = Color3.fromRGB(235, 80, 90),
+	Text = Color3.fromRGB(240, 238, 245),
+	SubText = Color3.fromRGB(170, 165, 185),
+}
+
+-- ============================================================
+-- UI helpers
+-- ============================================================
+local orderCounters = {}
+local function nextOrder(parent)
+	local n = (orderCounters[parent] or 0) + 1
+	orderCounters[parent] = n
+	return n
+end
+
+local function corner(parent, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 8)
+	c.Parent = parent
+	return c
+end
+
+local function stroke(parent, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color or Theme.AccentDim
+	s.Thickness = thickness or 1
+	s.Transparency = transparency or 0
+	s.Parent = parent
+	return s
+end
+
+local function makeButton(props)
+	local btn = Instance.new("TextButton")
+	btn.Name = props.Name or "Button"
+	btn.Size = props.Size or UDim2.new(0, 120, 0, 32)
+	local baseColor = props.Color or Theme.PanelLight
+	btn.BackgroundColor3 = baseColor
+	btn.AutoButtonColor = false
+	btn.Text = props.Text or ""
+	btn.TextColor3 = props.TextColor or Theme.Text
+	btn.Font = Enum.Font.GothamMedium
+	btn.TextSize = props.TextSize or 14
+	btn.BorderSizePixel = 0
+	if props.LayoutOrder then btn.LayoutOrder = props.LayoutOrder end
+	corner(btn, 6)
+	stroke(btn, props.StrokeColor or Theme.AccentDim, 1, 0.4)
+
+	btn.MouseEnter:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.12), {BackgroundColor3 = baseColor:Lerp(Color3.new(1, 1, 1), 0.15)}):Play()
+	end)
+	btn.MouseLeave:Connect(function()
+		TweenService:Create(btn, TweenInfo.new(0.12), {BackgroundColor3 = baseColor}):Play()
+	end)
+
+	if props.Parent then btn.Parent = props.Parent end
+	return btn
+end
+
+local function makeTextBox(props)
+	local box = Instance.new("TextBox")
+	box.Name = props.Name or "Input"
+	box.Size = props.Size or UDim2.new(0, 150, 0, 32)
+	box.BackgroundColor3 = Theme.Panel
+	box.Text = props.Default or ""
+	box.PlaceholderText = props.Placeholder or ""
+	box.PlaceholderColor3 = Theme.SubText
+	box.TextColor3 = Theme.Text
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 14
+	box.ClearTextOnFocus = false
+	box.BorderSizePixel = 0
+	if props.LayoutOrder then box.LayoutOrder = props.LayoutOrder end
+	corner(box, 6)
+	stroke(box, Theme.AccentDim, 1, 0.5)
+	if props.Parent then box.Parent = props.Parent end
+	return box
+end
+
+local function sectionLabel(text, parent, order)
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, 0, 0, 20)
+	lbl.Text = text
+	lbl.TextColor3 = Theme.Accent
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 14
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	if order then lbl.LayoutOrder = order end
+	lbl.Parent = parent
+	return lbl
+end
+
+local function formatUptime(totalSeconds)
+	totalSeconds = math.max(0, math.floor(totalSeconds))
+	local h = math.floor(totalSeconds / 3600)
+	local m = math.floor((totalSeconds % 3600) / 60)
+	local s = totalSeconds % 60
+	return string.format("%dh %dm %ds", h, m, s)
+end
+
+-- ============================================================
+-- Toggle button (top-left, next to the mic/topbar icons)
+-- ============================================================
+local toggleGui = Instance.new("ScreenGui")
+toggleGui.Name = "AdminPanelToggleGui"
+toggleGui.ResetOnSpawn = false
+toggleGui.IgnoreGuiInset = true
+toggleGui.DisplayOrder = 10
+toggleGui.Parent = player:WaitForChild("PlayerGui")
+
+-- Roblox's standard topbar is 36px tall on desktop, with native icons
+-- (menu/chat/voice-chat mic) vertically centered inside it -- match that
+-- exactly so this sits "even with the rest" of the row, just to the right
+-- of the native icon cluster.
+local TOPBAR_HEIGHT = 36
+local TOGGLE_SIZE = 32
+local TOGGLE_X = 220 -- confirmed clear of menu/chat/mic/backpack icons
+local TOGGLE_Y = 18 -- nudged down further to line up with the icon row
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "AdminPanelToggle"
+toggleBtn.Size = UDim2.new(0, TOGGLE_SIZE, 0, TOGGLE_SIZE)
+toggleBtn.Position = UDim2.new(0, TOGGLE_X, 0, TOGGLE_Y)
+toggleBtn.BackgroundColor3 = Theme.Panel
+toggleBtn.AutoButtonColor = false
+toggleBtn.Text = "A"
+toggleBtn.TextColor3 = Theme.Gold
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 16
+toggleBtn.BorderSizePixel = 0
+toggleBtn.ZIndex = 5
+toggleBtn.Parent = toggleGui
+toggleBtn.Visible = amAdmin
+corner(toggleBtn, TOGGLE_SIZE / 2)
+stroke(toggleBtn, Theme.Gold, 1.5, 0.3)
+
+local toggleGradient = Instance.new("UIGradient")
+toggleGradient.Color = ColorSequence.new(Theme.Accent, Color3.fromRGB(60, 40, 100))
+toggleGradient.Rotation = 90
+toggleGradient.Parent = toggleBtn
+
+toggleBtn.MouseEnter:Connect(function()
+	TweenService:Create(toggleBtn, TweenInfo.new(0.12), {Size = UDim2.new(0, TOGGLE_SIZE + 4, 0, TOGGLE_SIZE + 4)}):Play()
+end)
+toggleBtn.MouseLeave:Connect(function()
+	TweenService:Create(toggleBtn, TweenInfo.new(0.12), {Size = UDim2.new(0, TOGGLE_SIZE, 0, TOGGLE_SIZE)}):Play()
+end)
+
+-- ============================================================
+-- Panel scaffold
+-- ============================================================
+local panelGui = Instance.new("ScreenGui")
+panelGui.Name = "AdminPanelGui"
+panelGui.ResetOnSpawn = false
+panelGui.IgnoreGuiInset = false
+panelGui.DisplayOrder = 15
+panelGui.Parent = player:WaitForChild("PlayerGui")
+
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.new(0, 760, 0, 560)
+panel.Position = UDim2.new(0.5, -380, 0.5, -280)
+panel.BackgroundColor3 = Theme.Background
+panel.BorderSizePixel = 0
+panel.Visible = false
+panel.Parent = panelGui
+corner(panel, 14)
+stroke(panel, Theme.Accent, 1.5, 0.3)
+
+-- Header --
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 80)
+header.BackgroundTransparency = 1
+header.Parent = panel
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.BackgroundTransparency = 1
+titleLbl.Position = UDim2.new(0, 20, 0, 10)
+titleLbl.Size = UDim2.new(1, -80, 0, 18)
+titleLbl.Text = GAME_TITLE
+titleLbl.TextColor3 = Theme.SubText
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 12
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = header
+
+local welcomeLbl = Instance.new("TextLabel")
+welcomeLbl.BackgroundTransparency = 1
+welcomeLbl.Position = UDim2.new(0, 20, 0, 28)
+welcomeLbl.Size = UDim2.new(1, -80, 0, 28)
+welcomeLbl.Text = "Welcome back, " .. player.DisplayName
+welcomeLbl.TextColor3 = Theme.Text
+welcomeLbl.Font = Enum.Font.GothamBold
+welcomeLbl.TextSize = 22
+welcomeLbl.TextXAlignment = Enum.TextXAlignment.Left
+welcomeLbl.Parent = header
+
+local roleBadge = Instance.new("Frame")
+roleBadge.Position = UDim2.new(0, 20, 0, 58)
+roleBadge.Size = UDim2.new(0, 90, 0, 20)
+roleBadge.BackgroundColor3 = Theme.Blue
+roleBadge.BorderSizePixel = 0
+roleBadge.Parent = header
+corner(roleBadge, 10)
+
+local roleLabel = Instance.new("TextLabel")
+roleLabel.BackgroundTransparency = 1
+roleLabel.Size = UDim2.new(1, 0, 1, 0)
+roleLabel.Text = "ADMIN"
+roleLabel.TextColor3 = Color3.fromRGB(15, 15, 20)
+roleLabel.Font = Enum.Font.GothamBold
+roleLabel.TextSize = 12
+roleLabel.Parent = roleBadge
+
+local closeBtn = makeButton({Parent = header, Name = "CloseButton", Text = "X", Size = UDim2.new(0, 32, 0, 32), Color = Theme.Panel})
+closeBtn.Position = UDim2.new(1, -48, 0, 12)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+
+-- Stat tiles --
+local statsRow = Instance.new("Frame")
+statsRow.Name = "StatsRow"
+statsRow.Position = UDim2.new(0, 20, 0, 86)
+statsRow.Size = UDim2.new(1, -40, 0, 60)
+statsRow.BackgroundTransparency = 1
+statsRow.Parent = panel
+
+local statsLayout = Instance.new("UIListLayout")
+statsLayout.FillDirection = Enum.FillDirection.Horizontal
+statsLayout.Padding = UDim.new(0, 10)
+statsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+statsLayout.Parent = statsRow
+
+local function makeStatTile(label, order)
+	local tile = Instance.new("Frame")
+	tile.Size = UDim2.new(0, 172, 1, 0)
+	tile.BackgroundColor3 = Theme.Panel
+	tile.BorderSizePixel = 0
+	tile.LayoutOrder = order
+	corner(tile, 10)
+	tile.Parent = statsRow
+
+	local valueLbl = Instance.new("TextLabel")
+	valueLbl.BackgroundTransparency = 1
+	valueLbl.Size = UDim2.new(1, -16, 0, 26)
+	valueLbl.Position = UDim2.new(0, 8, 0, 6)
+	valueLbl.Text = "--"
+	valueLbl.TextColor3 = Theme.Accent
+	valueLbl.Font = Enum.Font.GothamBold
+	valueLbl.TextSize = 18
+	valueLbl.TextXAlignment = Enum.TextXAlignment.Left
+	valueLbl.Parent = tile
+
+	local capLbl = Instance.new("TextLabel")
+	capLbl.BackgroundTransparency = 1
+	capLbl.Size = UDim2.new(1, -16, 0, 18)
+	capLbl.Position = UDim2.new(0, 8, 0, 34)
+	capLbl.Text = label
+	capLbl.TextColor3 = Theme.SubText
+	capLbl.Font = Enum.Font.Gotham
+	capLbl.TextSize = 12
+	capLbl.TextXAlignment = Enum.TextXAlignment.Left
+	capLbl.Parent = tile
+
+	return valueLbl
+end
+
+local playersValue = makeStatTile("Players Online", 1)
+local uptimeValue = makeStatTile("Server Uptime", 2)
+local staffValue = makeStatTile("Staff Online", 3)
+local pingValue = makeStatTile("Your Ping", 4)
+
+-- Target field --
+local targetRow = Instance.new("Frame")
+targetRow.Name = "TargetRow"
+targetRow.Position = UDim2.new(0, 20, 0, 154)
+targetRow.Size = UDim2.new(1, -40, 0, 34)
+targetRow.BackgroundTransparency = 1
+targetRow.Parent = panel
+
+local targetLabel = Instance.new("TextLabel")
+targetLabel.BackgroundTransparency = 1
+targetLabel.Size = UDim2.new(0, 60, 1, 0)
+targetLabel.Text = "Target:"
+targetLabel.TextColor3 = Theme.SubText
+targetLabel.Font = Enum.Font.GothamMedium
+targetLabel.TextSize = 14
+targetLabel.TextXAlignment = Enum.TextXAlignment.Left
+targetLabel.Parent = targetRow
+
+local targetBox = makeTextBox({
+	Parent = targetRow,
+	Name = "TargetBox",
+	Default = "me",
+	Placeholder = "name / me / all / others / prefix*",
+	Size = UDim2.new(1, -60, 1, 0),
+})
+targetBox.Position = UDim2.new(0, 60, 0, 0)
+
+local function getTarget()
+	local t = targetBox.Text
+	if t == "" then t = "me" end
+	return t
+end
+
+local function sendCmd(cmdStr)
+	CommandEvent:FireServer(cmdStr)
+end
+
+-- Tabs --
+local tabsRow = Instance.new("Frame")
+tabsRow.Name = "TabsRow"
+tabsRow.Position = UDim2.new(0, 20, 0, 196)
+tabsRow.Size = UDim2.new(1, -40, 0, 32)
+tabsRow.BackgroundTransparency = 1
+tabsRow.Parent = panel
+
+local tabsLayout = Instance.new("UIListLayout")
+tabsLayout.FillDirection = Enum.FillDirection.Horizontal
+tabsLayout.Padding = UDim.new(0, 8)
+tabsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+tabsLayout.Parent = tabsRow
+
+local tabButtons = {}
+local tabFrames = {}
+
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Position = UDim2.new(0, 20, 0, 236)
+content.Size = UDim2.new(1, -40, 1, -256)
+content.BackgroundTransparency = 1
+content.Parent = panel
+
+local function selectTab(name)
+	for n, btn in pairs(tabButtons) do
+		btn.BackgroundColor3 = (n == name) and Theme.Accent or Theme.Panel
+		btn.TextColor3 = (n == name) and Color3.fromRGB(15, 15, 20) or Theme.SubText
+	end
+	for n, frame in pairs(tabFrames) do
+		frame.Visible = (n == name)
+	end
+end
+
+local function makeTab(name, order)
+	local btn = makeButton({Parent = tabsRow, Name = name .. "TabButton", Text = name, Size = UDim2.new(0, 170, 1, 0), Color = Theme.Panel, LayoutOrder = order})
+	btn.MouseButton1Click:Connect(function() selectTab(name) end)
+	tabButtons[name] = btn
+	return btn
+end
+
+makeTab("Actions", 1)
+makeTab("Communication", 2)
+makeTab("Items", 3)
+makeTab("Staff", 4)
+
+local function newTabScroll(name)
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Name = name .. "Tab"
+	scroll.Size = UDim2.new(1, 0, 1, 0)
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 6
+	scroll.ScrollBarImageColor3 = Theme.Accent
+	scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroll.Visible = false
+	scroll.Parent = content
+
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 12)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = scroll
+
+	tabFrames[name] = scroll
+	return scroll
+end
+
+local actionsTab = newTabScroll("Actions")
+local commTab = newTabScroll("Communication")
+local itemsTab = newTabScroll("Items")
+local staffTab = newTabScroll("Staff")
+
+selectTab("Actions")
+
+-- ============================================================
+-- Section / grid builder (used by the Actions tab)
+-- ============================================================
+local function addSection(parent, title)
+	local sec = Instance.new("Frame")
+	sec.Name = title
+	sec.Size = UDim2.new(1, 0, 0, 0)
+	sec.AutomaticSize = Enum.AutomaticSize.Y
+	sec.BackgroundTransparency = 1
+	sec.LayoutOrder = nextOrder(parent)
+	sec.Parent = parent
+
+	local secLayout = Instance.new("UIListLayout")
+	secLayout.Padding = UDim.new(0, 8)
+	secLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	secLayout.Parent = sec
+
+	sectionLabel(title, sec, nextOrder(sec))
+
+	return sec
+end
+
+local function addRow(sec, height, name)
+	local row = Instance.new("Frame")
+	row.Name = name or ("Row" .. nextOrder(sec) .. "_marker_unused")
+	row.Size = UDim2.new(1, 0, 0, height or 34)
+	row.BackgroundTransparency = 1
+	row.LayoutOrder = nextOrder(sec)
+	row.Parent = sec
+
+	local rowLayout = Instance.new("UIListLayout")
+	rowLayout.FillDirection = Enum.FillDirection.Horizontal
+	rowLayout.Padding = UDim.new(0, 8)
+	rowLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	rowLayout.Parent = row
+
+	return row
+end
+
+local function addGrid(sec, name)
+	local grid = Instance.new("Frame")
+	grid.Name = name or "Grid"
+	grid.Size = UDim2.new(1, 0, 0, 0)
+	grid.AutomaticSize = Enum.AutomaticSize.Y
+	grid.BackgroundTransparency = 1
+	grid.LayoutOrder = nextOrder(sec)
+	grid.Parent = sec
+
+	local gridLayout = Instance.new("UIGridLayout")
+	gridLayout.CellSize = UDim2.new(0, 168, 0, 34)
+	gridLayout.CellPadding = UDim2.new(0, 8, 0, 8)
+	gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	gridLayout.Parent = grid
+
+	return grid
+end
+
+-- one-click action button that just sends ";<cmd> <target>"
+local function targetedButton(grid, text, cmd, color)
+	local btn = makeButton({
+		Parent = grid,
+		Name = cmd .. "Button",
+		Text = text,
+		Color = color or Theme.PanelLight,
+		Size = UDim2.new(0, 168, 0, 34),
+		LayoutOrder = nextOrder(grid),
+	})
+	btn.MouseButton1Click:Connect(function()
+		sendCmd(";" .. cmd .. " " .. getTarget())
+	end)
+	return btn
+end
+
+-- ============================================================
+-- ACTIONS TAB
+-- ============================================================
+
+-- Movement --
+local movementSec = addSection(actionsTab, "MOVEMENT")
+
+local flyRow = addRow(movementSec, 34, "FlyRow")
+local flyOn = false
+local flyBtn = makeButton({Parent = flyRow, Name = "FlyButton", Text = "FLY: OFF", Size = UDim2.new(0, 168, 1, 0), Color = Theme.PanelLight, LayoutOrder = nextOrder(flyRow)})
+flyBtn.MouseButton1Click:Connect(function()
+	flyOn = not flyOn
+	sendCmd(flyOn and ";fly" or ";unfly")
+	flyBtn.Text = flyOn and "FLY: ON" or "FLY: OFF"
+	local newColor = flyOn and Theme.Green or Theme.PanelLight
+	flyBtn.BackgroundColor3 = newColor
+end)
+
+local speedRow = addRow(movementSec, 34, "SpeedRow")
+local speedBox = makeTextBox({Parent = speedRow, Name = "SpeedValueBox", Default = "16", Size = UDim2.new(0, 70, 1, 0), LayoutOrder = nextOrder(speedRow)})
+local speedBtn = makeButton({Parent = speedRow, Name = "SetSpeedButton", Text = "Set Speed", Size = UDim2.new(0, 168, 1, 0), Color = Theme.PanelLight, LayoutOrder = nextOrder(speedRow)})
+speedBtn.MouseButton1Click:Connect(function()
+	local value = tonumber(speedBox.Text) and speedBox.Text or "16"
+	sendCmd(";speed " .. getTarget() .. " " .. value)
+end)
+
+local movementGrid = addGrid(movementSec, "MovementGrid")
+targetedButton(movementGrid, "Noclip", "noclip", Theme.PanelLight)
+targetedButton(movementGrid, "Un-Noclip", "unnoclip", Theme.PanelLight)
+targetedButton(movementGrid, "Invisible", "invisible", Theme.PanelLight)
+targetedButton(movementGrid, "Visible", "visible", Theme.PanelLight)
+targetedButton(movementGrid, "Teleport To", "tp", Theme.Blue)
+targetedButton(movementGrid, "Bring", "bring", Theme.Blue)
+
+-- Moderation --
+local moderationSec = addSection(actionsTab, "MODERATION")
+
+local moderationGrid1 = addGrid(moderationSec, "ModerationGrid")
+targetedButton(moderationGrid1, "Kick", "kick", Theme.Red)
+targetedButton(moderationGrid1, "Perma Ban", "pban", Theme.Red)
+targetedButton(moderationGrid1, "Unban", "unban", Theme.Green)
+targetedButton(moderationGrid1, "Mute", "mute", Theme.PanelLight)
+targetedButton(moderationGrid1, "Unmute", "unmute", Theme.PanelLight)
+targetedButton(moderationGrid1, "Freeze", "freeze", Theme.PanelLight)
+targetedButton(moderationGrid1, "Unfreeze", "unfreeze", Theme.PanelLight)
+targetedButton(moderationGrid1, "Jail", "jail", Theme.PanelLight)
+targetedButton(moderationGrid1, "Unjail", "unjail", Theme.PanelLight)
+
+local banRow = addRow(moderationSec, 34, "BanRow")
+local banDurationBox = makeTextBox({Parent = banRow, Name = "BanDurationBox", Default = "10m", Placeholder = "10m / 2h / 1d", Size = UDim2.new(0, 120, 1, 0), LayoutOrder = nextOrder(banRow)})
+local banBtn = makeButton({Parent = banRow, Name = "TempBanButton", Text = "Temp Ban", Size = UDim2.new(0, 168, 1, 0), Color = Theme.Red, LayoutOrder = nextOrder(banRow)})
+banBtn.MouseButton1Click:Connect(function()
+	local dur = banDurationBox.Text ~= "" and banDurationBox.Text or "10m"
+	sendCmd(";ban " .. getTarget() .. " " .. dur)
+end)
+
+local warnRow = addRow(moderationSec, 34, "WarnRow")
+local warnBox = makeTextBox({Parent = warnRow, Name = "WarnMessageBox", Placeholder = "Warning message...", Size = UDim2.new(1, -140, 1, 0), LayoutOrder = nextOrder(warnRow)})
+local warnBtn = makeButton({Parent = warnRow, Name = "WarnButton", Text = "Warn", Size = UDim2.new(0, 130, 1, 0), Color = Theme.PanelLight, LayoutOrder = nextOrder(warnRow)})
+warnBtn.MouseButton1Click:Connect(function()
+	if warnBox.Text == "" then return end
+	sendCmd(";warn " .. getTarget() .. " " .. warnBox.Text)
+	warnBox.Text = ""
+end)
+
+-- Player State --
+local stateSec = addSection(actionsTab, "PLAYER STATE")
+local stateGrid = addGrid(stateSec, "PlayerStateGrid")
+targetedButton(stateGrid, "God Mode", "god", Theme.Green)
+targetedButton(stateGrid, "Un-God", "ungod", Theme.PanelLight)
+targetedButton(stateGrid, "Kill", "kill", Theme.Red)
+targetedButton(stateGrid, "Heal", "heal", Theme.Green)
+targetedButton(stateGrid, "Respawn", "respawn", Theme.PanelLight)
+targetedButton(stateGrid, "Explode", "explode", Theme.Red)
+targetedButton(stateGrid, "Fling", "fling", Theme.Red)
+
+-- ============================================================
+-- COMMUNICATION TAB
+-- ============================================================
+local announceSec = addSection(commTab, "SERVER ANNOUNCEMENT")
+local announceRow = addRow(announceSec, 34, "AnnounceRow")
+local announceBox = makeTextBox({Parent = announceRow, Name = "AnnounceMessageBox", Placeholder = "Message shown to everyone...", Size = UDim2.new(1, -140, 1, 0), LayoutOrder = nextOrder(announceRow)})
+local announceBtn = makeButton({Parent = announceRow, Name = "AnnounceButton", Text = "Announce", Size = UDim2.new(0, 130, 1, 0), Color = Theme.Accent, TextColor = Color3.fromRGB(15, 15, 20), LayoutOrder = nextOrder(announceRow)})
+announceBtn.MouseButton1Click:Connect(function()
+	if announceBox.Text == "" then return end
+	sendCmd(";m " .. announceBox.Text)
+	announceBox.Text = ""
+end)
+
+local pmSec = addSection(commTab, "PRIVATE MESSAGE (uses Target field above)")
+local pmRow = addRow(pmSec, 34, "PMRow")
+local pmBox = makeTextBox({Parent = pmRow, Name = "PMMessageBox", Placeholder = "Private message...", Size = UDim2.new(1, -140, 1, 0), LayoutOrder = nextOrder(pmRow)})
+local pmBtn = makeButton({Parent = pmRow, Name = "SendPMButton", Text = "Send PM", Size = UDim2.new(0, 130, 1, 0), Color = Theme.PanelLight, LayoutOrder = nextOrder(pmRow)})
+pmBtn.MouseButton1Click:Connect(function()
+	if pmBox.Text == "" then return end
+	sendCmd(";pm " .. getTarget() .. " " .. pmBox.Text)
+	pmBox.Text = ""
+end)
+
+local hintSec = addSection(commTab, "HINT TOAST (uses Target field above, try 'all')")
+local hintRow = addRow(hintSec, 34, "HintRow")
+local hintBox = makeTextBox({Parent = hintRow, Name = "HintMessageBox", Placeholder = "Hint text...", Size = UDim2.new(1, -140, 1, 0), LayoutOrder = nextOrder(hintRow)})
+local hintBtn = makeButton({Parent = hintRow, Name = "SendHintButton", Text = "Send Hint", Size = UDim2.new(0, 130, 1, 0), Color = Theme.PanelLight, LayoutOrder = nextOrder(hintRow)})
+hintBtn.MouseButton1Click:Connect(function()
+	if hintBox.Text == "" then return end
+	sendCmd(";hint " .. getTarget() .. " " .. hintBox.Text)
+	hintBox.Text = ""
+end)
+
+-- ============================================================
+-- ITEMS TAB
+-- ============================================================
+local itemsSec = addSection(itemsTab, "GIVE ITEM (uses Target field above)")
+local itemsRow = addRow(itemsSec, 34, "ItemsRow")
+local itemBox = makeTextBox({Parent = itemsRow, Name = "ItemNameBox", Placeholder = "Item name (see ItemRegistry.lua)...", Size = UDim2.new(1, -140, 1, 0), LayoutOrder = nextOrder(itemsRow)})
+local giveBtn = makeButton({Parent = itemsRow, Name = "GiveItemButton", Text = "Give Item", Size = UDim2.new(0, 130, 1, 0), Color = Theme.Green, LayoutOrder = nextOrder(itemsRow)})
+giveBtn.MouseButton1Click:Connect(function()
+	if itemBox.Text == "" then return end
+	sendCmd(";give " .. getTarget() .. " " .. itemBox.Text)
+	itemBox.Text = ""
+end)
+
+local itemsNoteRow = addRow(itemsSec, 20, "ItemsNoteRow")
+local itemsNote = Instance.new("TextLabel")
+itemsNote.BackgroundTransparency = 1
+itemsNote.Size = UDim2.new(1, 0, 1, 0)
+itemsNote.Text = "New items are added by an ItemRegistry entry in Studio -- this box just calls ;give."
+itemsNote.TextColor3 = Theme.SubText
+itemsNote.Font = Enum.Font.Gotham
+itemsNote.TextSize = 12
+itemsNote.TextXAlignment = Enum.TextXAlignment.Left
+itemsNote.LayoutOrder = nextOrder(itemsNoteRow)
+itemsNote.Parent = itemsNoteRow
+
+-- ============================================================
+-- STAFF TAB
+-- ============================================================
+
+-- Owner-only: promote/demote a Temp Admin for this server session.
+-- (Never touches AdminConfig.lua -- see the server-side note.)
+local promoteSec = addSection(staffTab, "GRANT ADMIN (Owner Only, This Session)")
+promoteSec.Visible = false -- hidden until refreshInfo confirms Owner (avoids a one-frame flash for Admins)
+
+local promoteNoteRow = addRow(promoteSec, 18, "PromoteNoteRow")
+local promoteNote = Instance.new("TextLabel")
+promoteNote.BackgroundTransparency = 1
+promoteNote.Size = UDim2.new(1, 0, 1, 0)
+promoteNote.Text = "Uses the Target field above. Temporary for this server session -- for a permanent Admin, add their UserId in AdminConfig.lua."
+promoteNote.TextColor3 = Theme.SubText
+promoteNote.Font = Enum.Font.Gotham
+promoteNote.TextSize = 12
+promoteNote.TextWrapped = true
+promoteNote.TextXAlignment = Enum.TextXAlignment.Left
+promoteNote.LayoutOrder = nextOrder(promoteNoteRow)
+promoteNote.Parent = promoteNoteRow
+
+local promoteRow = addRow(promoteSec, 34, "PromoteRow")
+local grantAdminBtn = makeButton({Parent = promoteRow, Name = "GrantAdminButton", Text = "Grant Temp Admin", Size = UDim2.new(0, 168, 1, 0), Color = Theme.Green, LayoutOrder = nextOrder(promoteRow)})
+local revokeAdminBtn = makeButton({Parent = promoteRow, Name = "RevokeAdminButton", Text = "Revoke Temp Admin", Size = UDim2.new(0, 168, 1, 0), Color = Theme.Red, LayoutOrder = nextOrder(promoteRow)})
+
+grantAdminBtn.MouseButton1Click:Connect(function()
+	sendCmd(";makeadmin " .. getTarget())
+end)
+revokeAdminBtn.MouseButton1Click:Connect(function()
+	sendCmd(";removeadmin " .. getTarget())
+end)
+
+sectionLabel("ONLINE STAFF", staffTab, nextOrder(staffTab))
+
+local staffListContainer = Instance.new("Frame")
+staffListContainer.Name = "StaffListContainer"
+staffListContainer.Size = UDim2.new(1, 0, 0, 0)
+staffListContainer.AutomaticSize = Enum.AutomaticSize.Y
+staffListContainer.BackgroundTransparency = 1
+staffListContainer.LayoutOrder = nextOrder(staffTab)
+staffListContainer.Parent = staffTab
+
+local staffListLayout = Instance.new("UIListLayout")
+staffListLayout.Padding = UDim.new(0, 6)
+staffListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+staffListLayout.Parent = staffListContainer
+
+local staffRowOrder = 0
+
+local function clearStaffList()
+	for _, child in ipairs(staffListContainer:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+	staffRowOrder = 0
+end
+
+local function addStaffRow(name, role)
+	staffRowOrder += 1
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 30)
+	row.BackgroundColor3 = Theme.Panel
+	row.BorderSizePixel = 0
+	row.LayoutOrder = staffRowOrder
+	row.Parent = staffListContainer
+	corner(row, 6)
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Size = UDim2.new(0.6, 0, 1, 0)
+	nameLbl.Position = UDim2.new(0, 10, 0, 0)
+	nameLbl.Text = name
+	nameLbl.TextColor3 = Theme.Text
+	nameLbl.Font = Enum.Font.GothamMedium
+	nameLbl.TextSize = 13
+	nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nameLbl.Parent = row
+
+	local roleLbl = Instance.new("TextLabel")
+	roleLbl.BackgroundTransparency = 1
+	roleLbl.Size = UDim2.new(0.4, -10, 1, 0)
+	roleLbl.Position = UDim2.new(0.6, 0, 0, 0)
+	roleLbl.Text = role
+	roleLbl.TextColor3 = (role == "Owner") and Theme.Gold or Theme.Blue
+	roleLbl.Font = Enum.Font.GothamBold
+	roleLbl.TextSize = 13
+	roleLbl.TextXAlignment = Enum.TextXAlignment.Right
+	roleLbl.Parent = row
+end
+
+-- ============================================================
+-- Live data refresh (role badge, stat tiles, staff list)
+-- ============================================================
+local serverStartTime = nil
+
+local function refreshInfo()
+	local ok, info = pcall(function()
+		return AdminPanelInfo:InvokeServer()
+	end)
+
+	if not ok or not info then return end
+
+	roleLabel.Text = string.upper(info.Role)
+	local roleColor = (info.Role == "Owner") and Theme.Gold or Theme.Blue
+	roleBadge.BackgroundColor3 = roleColor
+	promoteSec.Visible = (info.Role == "Owner")
+
+	playersValue.Text = info.PlayerCount .. " / " .. info.MaxPlayers
+	staffValue.Text = tostring(#info.OnlineStaff)
+	serverStartTime = info.ServerStartTime
+
+	clearStaffList()
+	if #info.OnlineStaff == 0 then
+		addStaffRow("No staff online", "")
+	else
+		for _, entry in ipairs(info.OnlineStaff) do
+			addStaffRow(entry.Name, entry.Role)
+		end
+	end
+end
+
+-- ============================================================
+-- Open / close
+-- ============================================================
+local panelOpen = false
+
+local function setPanelOpen(open)
+	panelOpen = open
+	panel.Visible = open
+
+	if open then
+		refreshInfo()
+
+		task.spawn(function()
+			while panelOpen and panel.Visible do
+				if serverStartTime then
+					uptimeValue.Text = formatUptime(os.time() - serverStartTime)
+				end
+
+				local pingOk, pingSeconds = pcall(function()
+					return player:GetNetworkPing()
+				end)
+
+				if pingOk and pingSeconds then
+					pingValue.Text = string.format("%d ms", math.floor(pingSeconds * 1000))
+				else
+					pingValue.Text = "--"
+				end
+
+				task.wait(1)
+			end
+		end)
+
+		task.spawn(function()
+			while panelOpen and panel.Visible do
+				task.wait(8)
+				if panelOpen and panel.Visible then
+					refreshInfo()
+				end
+			end
+		end)
+	end
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+	setPanelOpen(not panelOpen)
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	setPanelOpen(false)
+end)
+
+-- Live promote/demote: show or hide the toggle instantly, no rejoin needed.
+AdminStatusChanged.OnClientEvent:Connect(function(isNowAdmin)
+	amAdmin = isNowAdmin
+	toggleBtn.Visible = isNowAdmin
+
+	if isNowAdmin then
+		refreshInfo()
+	else
+		setPanelOpen(false)
+	end
+end)
+
+print("[AdminPanelClient] Loaded.")
