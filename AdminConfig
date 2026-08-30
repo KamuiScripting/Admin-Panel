@@ -1,0 +1,16 @@
+local AdminConfig = {}
+
+
+AdminConfig.Owners = {
+	1071198237, -- <-- replace with YOUR UserId, then add more if you want
+}
+
+
+AdminConfig.Admins = {
+
+}
+
+
+AdminConfig.CommandPrefix = ";"
+
+return AdminConfig
